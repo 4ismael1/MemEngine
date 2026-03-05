@@ -3,7 +3,7 @@ use std::{
     ffi::c_void,
     fs,
     mem::size_of,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::ct_table::{build_cheat_table_xml, parse_cheat_table_xml};
 use crate::models::{
-    PagedScanResults, PointerCandidate, PointerScanRequest, PointerScanResults, ProcessSummary,
-    ScanMode, ScanRequest, ScanResultRow, SessionInfo, UpdateWatchRequest, ValueType, WatchEntry,
-    WriteMemoryRequest, WriteMemoryResult, WriteStatus,
+    CtImportSummary, PagedScanResults, PointerCandidate, PointerScanRequest, PointerScanResults,
+    ProcessSummary, ScanMode, ScanRequest, ScanResultRow, SessionInfo, UpdateWatchRequest,
+    ValueType, WatchEntry, WriteMemoryRequest, WriteMemoryResult, WriteStatus, WriteWatchRequest,
 };
 
 const DEFAULT_PAGE_SIZE: u32 = 250;
@@ -721,6 +722,44 @@ impl Engine {
         }
     }
 
+    fn try_write_watch_value(&mut self, request: &WriteWatchRequest) -> Result<u64, EngineError> {
+        let session = self.session.as_mut().ok_or(EngineError::NotAttached)?;
+        let current = session
+            .watch_list
+            .get(&request.address)
+            .cloned()
+            .ok_or(EngineError::InvalidAddress)?;
+        let resolved_address = resolve_watch_runtime_address(&session.process, &current)?;
+        let bytes = value_bytes_from_input(&request.value, &request.value_type)?;
+        session.process.write_exact(resolved_address, &bytes)?;
+
+        let mut verify = vec![0_u8; bytes.len()];
+        session.process.read_exact(resolved_address, &mut verify)?;
+        if verify != bytes {
+            return Err(EngineError::WriteVerificationFailed);
+        }
+
+        if let Some(watch) = session.watch_list.get_mut(&request.address) {
+            watch.value_type = request.value_type.clone();
+            watch.value = request.value.clone();
+        }
+
+        Ok(resolved_address)
+    }
+
+    pub fn write_watch_value(&mut self, request: &WriteWatchRequest) -> WriteMemoryResult {
+        match self.try_write_watch_value(request) {
+            Ok(resolved_address) => WriteMemoryResult {
+                address: request.address,
+                status: WriteStatus::Ok,
+                message: format!("Watch write applied (resolved 0x{resolved_address:X})"),
+                error_kind: None,
+                error_code: None,
+            },
+            Err(error) => write_result_from_error(request.address, error),
+        }
+    }
+
     pub fn add_watch(&mut self, mut entry: WatchEntry) -> Result<WatchEntry, EngineError> {
         let session = self.session.as_mut().ok_or(EngineError::NotAttached)?;
         let value_size = match entry.value_type {
@@ -732,7 +771,8 @@ impl Engine {
 
         if entry.value.trim().is_empty() {
             let mut value_bytes = vec![0_u8; value_size];
-            session.process.read_exact(entry.address, &mut value_bytes)?;
+            let resolved_address = resolve_watch_runtime_address(&session.process, &entry)?;
+            session.process.read_exact(resolved_address, &mut value_bytes)?;
             entry.value = value_string_from_bytes(&value_bytes, &entry.value_type)?;
         } else {
             let _ = value_bytes_from_input(&entry.value, &entry.value_type)?;
@@ -782,7 +822,19 @@ impl Engine {
 
         if value.is_empty() {
             let mut value_bytes = vec![0_u8; value_size];
-            session.process.read_exact(request.address, &mut value_bytes)?;
+            let watch_for_resolution = WatchEntry {
+                address: request.address,
+                address_expression: current.address_expression.clone(),
+                pointer_offsets: current.pointer_offsets.clone(),
+                value_type: value_type.clone(),
+                value: current.value.clone(),
+                alias: current.alias.clone(),
+                group_path: current.group_path.clone(),
+                frozen: current.frozen,
+            };
+            let resolved_address =
+                resolve_watch_runtime_address(&session.process, &watch_for_resolution)?;
+            session.process.read_exact(resolved_address, &mut value_bytes)?;
             value = value_string_from_bytes(&value_bytes, &value_type)?;
         } else {
             let _ = value_bytes_from_input(&value, &value_type)?;
@@ -790,9 +842,12 @@ impl Engine {
 
         let updated = WatchEntry {
             address: request.address,
+            address_expression: current.address_expression,
+            pointer_offsets: current.pointer_offsets,
             value_type,
             value,
             alias,
+            group_path: current.group_path,
             frozen: current.frozen,
         };
 
@@ -820,9 +875,15 @@ impl Engine {
             };
             if let Some(value_size) = value_size {
                 let mut value_bytes = vec![0_u8; value_size];
-                if session.process.read_exact(watch.address, &mut value_bytes).is_ok() {
-                    if let Ok(value) = value_string_from_bytes(&value_bytes, &watch.value_type) {
-                        current.value = value;
+                if let Ok(resolved_address) = resolve_watch_runtime_address(&session.process, watch) {
+                    if session
+                        .process
+                        .read_exact(resolved_address, &mut value_bytes)
+                        .is_ok()
+                    {
+                        if let Ok(value) = value_string_from_bytes(&value_bytes, &watch.value_type) {
+                            current.value = value;
+                        }
                     }
                 }
             }
@@ -841,7 +902,16 @@ impl Engine {
                 continue;
             }
             let value_bytes = value_bytes_from_input(&watch.value, &watch.value_type)?;
-            if let Err(err) = session.process.write_exact(watch.address, &value_bytes) {
+            let resolved_address = match resolve_watch_runtime_address(&session.process, watch) {
+                Ok(address) => address,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    continue;
+                }
+            };
+            if let Err(err) = session.process.write_exact(resolved_address, &value_bytes) {
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
@@ -864,7 +934,7 @@ impl Engine {
             entries: session.watch_list.clone(),
         };
         let data = serde_json::to_string_pretty(&payload)?;
-        fs::write(path, data)?;
+        write_text_file_with_backup(path, &data)?;
         Ok(())
     }
 
@@ -885,6 +955,84 @@ impl Engine {
         session.watch_list = map;
         Ok(session.watch_list.values().cloned().collect())
     }
+
+    pub fn load_cheat_engine_table(&mut self, path: &Path) -> Result<CtImportSummary, EngineError> {
+        let session = self.session.as_mut().ok_or(EngineError::NotAttached)?;
+        let content = fs::read_to_string(path)?;
+        let mut summary = parse_cheat_table_xml(&content).map_err(EngineError::InvalidValue)?;
+
+        let mut deduped = BTreeMap::<u64, WatchEntry>::new();
+        let mut duplicate_count = 0_usize;
+        let mut unresolved_expression_count = 0_usize;
+
+        for (index, mut entry) in summary.entries.into_iter().enumerate() {
+            let has_expression = entry
+                .address_expression
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty());
+
+            if has_expression {
+                match resolve_watch_base_address(&session.process, &entry) {
+                    Ok(resolved) => {
+                        entry.address = resolved;
+                    }
+                    Err(_) => {
+                        unresolved_expression_count =
+                            unresolved_expression_count.saturating_add(1);
+                        if entry.address == 0 {
+                            entry.address = allocate_virtual_watch_address(
+                                &deduped,
+                                index as u64,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if deduped.insert(entry.address, entry).is_some() {
+                duplicate_count = duplicate_count.saturating_add(1);
+            }
+        }
+
+        if unresolved_expression_count > 0 {
+            summary.warnings.push(format!(
+                "{unresolved_expression_count} entries use unresolved module expressions and were kept as virtual watch addresses"
+            ));
+        }
+
+        if duplicate_count > 0 {
+            summary.warnings.push(format!(
+                "{duplicate_count} duplicated address entries were merged (last entry kept)"
+            ));
+        }
+
+        session.watch_list = deduped;
+
+        let entries: Vec<WatchEntry> = session.watch_list.values().cloned().collect();
+        summary.imported = entries.len();
+        summary.entries = entries;
+        Ok(summary)
+    }
+
+    pub fn save_cheat_engine_table(&self, path: &Path) -> Result<(), EngineError> {
+        let session = self.session.as_ref().ok_or(EngineError::NotAttached)?;
+        let entries: Vec<WatchEntry> = session.watch_list.values().cloned().collect();
+        let xml = build_cheat_table_xml(&entries).map_err(EngineError::InvalidValue)?;
+        write_text_file_with_backup(path, &xml)?;
+        Ok(())
+    }
+}
+
+fn allocate_virtual_watch_address(entries: &BTreeMap<u64, WatchEntry>, sequence: u64) -> u64 {
+    const VIRTUAL_START: u64 = 0x001F_0000_0000_0000;
+    let mut candidate = VIRTUAL_START.saturating_sub(sequence);
+
+    while candidate == 0 || entries.contains_key(&candidate) {
+        candidate = candidate.saturating_sub(1);
+    }
+
+    candidate
 }
 
 pub struct SharedState {
@@ -906,6 +1054,7 @@ impl Default for SharedState {
 #[cfg(windows)]
 struct ProcessHandle {
     handle: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
     writable: bool,
 }
 
@@ -944,6 +1093,7 @@ impl ProcessHandle {
         if !full_access.is_null() {
             return Ok(Self {
                 handle: full_access,
+                pid,
                 writable: true,
             });
         }
@@ -956,6 +1106,7 @@ impl ProcessHandle {
             if !read_only.is_null() {
                 return Ok(Self {
                     handle: read_only,
+                    pid,
                     writable: false,
                 });
             }
@@ -1127,6 +1278,58 @@ impl ProcessHandle {
 
         Ok(())
     }
+
+    fn module_base_address(&self, module_name: &str) -> Result<u64, EngineError> {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
+            TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+        };
+
+        let target = normalize_module_name(module_name);
+        if target.is_empty() {
+            return Err(EngineError::InvalidValue("module name is empty".to_string()));
+        }
+
+        // SAFETY: Snapshot call has no aliasing requirements and uses a valid PID.
+        let snapshot =
+            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, self.pid) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(EngineError::Protection(classify_protection_issue(
+                "module_snapshot",
+                last_os_error_code(),
+                None,
+                None,
+                false,
+            )));
+        }
+
+        let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
+
+        let mut found: Option<u64> = None;
+        // SAFETY: entry points to a valid initialized buffer with correct dwSize.
+        let mut has_item = unsafe { Module32FirstW(snapshot, &mut entry) } != 0;
+        while has_item {
+            let raw_name = widestring_from_fixed_buf(&entry.szModule);
+            let normalized = normalize_module_name(&raw_name);
+            if !normalized.is_empty() && normalized == target {
+                found = Some(entry.modBaseAddr as usize as u64);
+                break;
+            }
+            // SAFETY: entry remains valid across iteration with unchanged dwSize.
+            has_item = unsafe { Module32NextW(snapshot, &mut entry) } != 0;
+        }
+
+        // SAFETY: snapshot was returned by CreateToolhelp32Snapshot.
+        unsafe {
+            CloseHandle(snapshot);
+        }
+
+        found.ok_or_else(|| {
+            EngineError::InvalidValue(format!("module '{module_name}' was not found in process"))
+        })
+    }
 }
 
 #[cfg(not(windows))]
@@ -1149,12 +1352,33 @@ impl ProcessHandle {
     fn write_exact(&self, _address: u64, _input: &[u8]) -> Result<(), EngineError> {
         Err(EngineError::UnsupportedPlatform)
     }
+
+    fn module_base_address(&self, _module_name: &str) -> Result<u64, EngineError> {
+        Err(EngineError::UnsupportedPlatform)
+    }
 }
 
 #[cfg(windows)]
 fn last_os_error_code() -> u32 {
     // SAFETY: GetLastError has no preconditions.
     unsafe { windows_sys::Win32::Foundation::GetLastError() }
+}
+
+#[cfg(windows)]
+fn widestring_from_fixed_buf(buf: &[u16]) -> String {
+    let len = buf.iter().position(|item| *item == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(windows)]
+fn normalize_module_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let basename = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    basename.to_ascii_lowercase()
 }
 
 #[cfg(not(windows))]
@@ -1794,12 +2018,315 @@ fn resolve_pointer_candidate(
     Ok(current)
 }
 
+fn resolve_watch_runtime_address(
+    process: &ProcessHandle,
+    watch: &WatchEntry,
+) -> Result<u64, EngineError> {
+    let (base, mut expression_offsets) = resolve_watch_expression(process, watch)?;
+    if let Some(offsets) = watch.pointer_offsets.as_ref() {
+        expression_offsets.extend(offsets.iter().copied());
+    }
+
+    if expression_offsets.is_empty() {
+        return Ok(base);
+    }
+
+    // CE offset chains are stored from outer-most to inner-most in table XML.
+    // The runtime dereference must apply them in reverse order.
+    let mut runtime_offsets = expression_offsets;
+    runtime_offsets.reverse();
+    resolve_pointer_candidate(process, base, &runtime_offsets, pointer_type_size())
+}
+
+fn resolve_watch_base_address(process: &ProcessHandle, watch: &WatchEntry) -> Result<u64, EngineError> {
+    let (base, _offsets) = resolve_watch_expression(process, watch)?;
+    Ok(base)
+}
+
+fn resolve_watch_expression(
+    process: &ProcessHandle,
+    watch: &WatchEntry,
+) -> Result<(u64, Vec<i64>), EngineError> {
+    let expression = watch
+        .address_expression
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+
+    let Some(expression) = expression else {
+        return Ok((watch.address, Vec::new()));
+    };
+
+    if expression.contains('[') || expression.contains(']') {
+        let parsed = parse_watch_pointer_expression(expression)?;
+        let base = resolve_simple_watch_base_address(process, &parsed.base_expression)?;
+        return Ok((base, parsed.pointer_offsets));
+    }
+
+    let base = resolve_simple_watch_base_address(process, expression)?;
+    Ok((base, Vec::new()))
+}
+
+fn resolve_simple_watch_base_address(
+    process: &ProcessHandle,
+    expression: &str,
+) -> Result<u64, EngineError> {
+    match parse_watch_address_expression(expression)? {
+        WatchAddressExpression::Absolute(address) => Ok(address),
+        WatchAddressExpression::ModuleOffset { module, offset } => {
+            let module_base = process.module_base_address(&module)?;
+            let next = i128::from(module_base) + i128::from(offset);
+            if next < 0 || next > i128::from(u64::MAX) {
+                return Err(EngineError::InvalidAddress);
+            }
+            Ok(next as u64)
+        }
+    }
+}
+
+struct ParsedWatchPointerExpression {
+    base_expression: String,
+    // CE-compatible pointer chain order (outer-most to inner-most).
+    pointer_offsets: Vec<i64>,
+}
+
+enum WatchAddressExpression {
+    Absolute(u64),
+    ModuleOffset { module: String, offset: i64 },
+}
+
+fn parse_watch_address_expression(raw: &str) -> Result<WatchAddressExpression, EngineError> {
+    if let Ok(address) = parse_watch_absolute_address(raw) {
+        return Ok(WatchAddressExpression::Absolute(address));
+    }
+
+    let (module, offset) = parse_watch_module_expression(raw)?;
+    Ok(WatchAddressExpression::ModuleOffset { module, offset })
+}
+
+fn parse_watch_absolute_address(raw: &str) -> Result<u64, EngineError> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(EngineError::InvalidValue("address is empty".to_string()));
+    }
+
+    if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16)
+            .map_err(|_| EngineError::InvalidValue("invalid address".to_string()));
+    }
+    if let Some(hex) = value.strip_prefix('$') {
+        return u64::from_str_radix(hex, 16)
+            .map_err(|_| EngineError::InvalidValue("invalid address".to_string()));
+    }
+
+    if value.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return u64::from_str_radix(value, 16)
+            .or_else(|_| value.parse::<u64>())
+            .map_err(|_| EngineError::InvalidValue("invalid address".to_string()));
+    }
+
+    value
+        .parse::<u64>()
+        .map_err(|_| EngineError::InvalidValue("invalid address".to_string()))
+}
+
+fn parse_watch_module_expression(raw: &str) -> Result<(String, i64), EngineError> {
+    let expression = raw.trim();
+    if expression.is_empty() {
+        return Err(EngineError::InvalidValue("address expression is empty".to_string()));
+    }
+
+    let operator_index = expression
+        .char_indices()
+        .skip(1)
+        .find_map(|(index, ch)| (ch == '+' || ch == '-').then_some(index));
+
+    let module = operator_index
+        .map(|index| &expression[..index])
+        .unwrap_or(expression)
+        .trim()
+        .trim_matches('"')
+        .trim();
+    if module.is_empty() {
+        return Err(EngineError::InvalidValue("module name is empty".to_string()));
+    }
+
+    let offset = if let Some(index) = operator_index {
+        let offset_raw = expression[index..].trim();
+        let sign = if offset_raw.starts_with('-') { -1_i64 } else { 1_i64 };
+        let unsigned = offset_raw.trim_start_matches(['+', '-']).trim();
+        let offset_unsigned = parse_watch_number(unsigned)? as i64;
+        sign.saturating_mul(offset_unsigned)
+    } else {
+        0
+    };
+
+    Ok((module.to_string(), offset))
+}
+
+fn parse_watch_pointer_expression(raw: &str) -> Result<ParsedWatchPointerExpression, EngineError> {
+    let expression = raw.trim();
+    if !expression.starts_with('[') {
+        return Err(EngineError::InvalidValue(
+            "pointer address expression must start with '['".to_string(),
+        ));
+    }
+
+    let (base_expression, pointer_offsets) = parse_watch_pointer_chain(expression)?;
+    if pointer_offsets.is_empty() {
+        return Err(EngineError::InvalidValue(
+            "pointer expression did not produce pointer offsets".to_string(),
+        ));
+    }
+
+    Ok(ParsedWatchPointerExpression {
+        base_expression,
+        pointer_offsets,
+    })
+}
+
+fn parse_watch_pointer_chain(raw: &str) -> Result<(String, Vec<i64>), EngineError> {
+    let value = raw.trim();
+    if value.starts_with('[') {
+        let (inner_expression, tail) = split_watch_bracketed_expression(value)?;
+        let (base_expression, mut inner_offsets) = parse_watch_pointer_chain(inner_expression)?;
+        let offset = parse_watch_optional_trailing_offset(tail)?.unwrap_or(0);
+
+        let mut offsets = vec![offset];
+        offsets.append(&mut inner_offsets);
+        return Ok((base_expression, offsets));
+    }
+
+    if parse_watch_absolute_address(value).is_ok() || parse_watch_module_expression(value).is_ok() {
+        return Ok((value.to_string(), Vec::new()));
+    }
+
+    Err(EngineError::InvalidValue(
+        "invalid pointer base expression".to_string(),
+    ))
+}
+
+fn split_watch_bracketed_expression(raw: &str) -> Result<(&str, &str), EngineError> {
+    let expression = raw.trim();
+    if !expression.starts_with('[') {
+        return Err(EngineError::InvalidValue(
+            "pointer expression must start with '['".to_string(),
+        ));
+    }
+
+    let mut depth = 0_i64;
+    let mut closing_index: Option<usize> = None;
+    for (index, ch) in expression.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(EngineError::InvalidValue(
+                        "unbalanced pointer brackets".to_string(),
+                    ));
+                }
+                if depth == 0 {
+                    closing_index = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let close = closing_index.ok_or_else(|| {
+        EngineError::InvalidValue("missing closing bracket in pointer expression".to_string())
+    })?;
+    let inner = expression[1..close].trim();
+    if inner.is_empty() {
+        return Err(EngineError::InvalidValue(
+            "pointer expression has an empty inner expression".to_string(),
+        ));
+    }
+    let tail = expression[close + 1..].trim();
+    Ok((inner, tail))
+}
+
+fn parse_watch_optional_trailing_offset(raw: &str) -> Result<Option<i64>, EngineError> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !(value.starts_with('+') || value.starts_with('-')) {
+        return Err(EngineError::InvalidValue(
+            "pointer expression tail must be +offset or -offset".to_string(),
+        ));
+    }
+
+    let sign = if value.starts_with('-') { -1_i64 } else { 1_i64 };
+    let unsigned = value.trim_start_matches(['+', '-']).trim();
+    if unsigned.is_empty() {
+        return Err(EngineError::InvalidValue(
+            "pointer expression offset is empty".to_string(),
+        ));
+    }
+    let parsed = parse_watch_number(unsigned)? as i64;
+    Ok(Some(sign.saturating_mul(parsed)))
+}
+
+fn parse_watch_number(raw: &str) -> Result<u64, EngineError> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(EngineError::InvalidValue("number is empty".to_string()));
+    }
+
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .or_else(|| value.strip_prefix('$'))
+    {
+        return u64::from_str_radix(hex, 16)
+            .map_err(|_| EngineError::InvalidValue("invalid number".to_string()));
+    }
+
+    if value.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return u64::from_str_radix(value, 16)
+            .or_else(|_| value.parse::<u64>())
+            .map_err(|_| EngineError::InvalidValue("invalid number".to_string()));
+    }
+
+    value
+        .parse::<u64>()
+        .map_err(|_| EngineError::InvalidValue("invalid number".to_string()))
+}
+
 fn compute_watch_table_checksum(
     entries: &BTreeMap<u64, WatchEntry>,
 ) -> Result<String, EngineError> {
     let bytes = serde_json::to_vec(entries)?;
     let digest = Sha256::digest(bytes);
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn backup_path_for(path: &Path) -> Result<PathBuf, EngineError> {
+    let mut backup = path
+        .to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| EngineError::InvalidValue("invalid path encoding".to_string()))?;
+    backup.push_str(".bak");
+    Ok(PathBuf::from(backup))
+}
+
+fn write_text_file_with_backup(path: &Path, data: &str) -> Result<(), EngineError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    if path.exists() {
+        let backup = backup_path_for(path)?;
+        fs::copy(path, &backup)?;
+    }
+
+    fs::write(path, data)?;
+    Ok(())
 }
 
 fn parse_offsets(raw: &str) -> Result<Vec<i64>, EngineError> {
@@ -2477,6 +3004,54 @@ mod tests {
     }
 
     #[test]
+    fn parse_watch_module_expression_accepts_module_without_offset() {
+        let parsed =
+            parse_watch_module_expression("Game.exe").expect("module-only expression should parse");
+        assert_eq!(parsed.0, "Game.exe");
+        assert_eq!(parsed.1, 0);
+    }
+
+    #[test]
+    fn parse_watch_pointer_expression_supports_nested_offsets() {
+        let parsed = parse_watch_pointer_expression("[[Game.exe+1234]+0x20]+8")
+            .expect("nested pointer expression should parse");
+        assert_eq!(parsed.base_expression, "Game.exe+1234");
+        assert_eq!(parsed.pointer_offsets, vec![8, 32]);
+    }
+
+    #[test]
+    fn write_watch_value_resolves_nested_pointer_expression_chain() {
+        let mut target = Box::new(555_i32);
+        let target_address = (&mut *target as *mut i32) as u64;
+        let mut level1 = Box::new(target_address as usize);
+        let level1_address = (&mut *level1 as *mut usize) as u64;
+        let mut base = Box::new(level1_address as usize);
+        let base_address = (&mut *base as *mut usize) as u64;
+
+        let mut engine = bootstrap_engine();
+        engine
+            .add_watch(WatchEntry {
+                address: base_address,
+                address_expression: Some(format!("[[0x{base_address:X}]+0]+0")),
+                pointer_offsets: None,
+                value_type: ValueType::I32,
+                value: "555".to_string(),
+                alias: Some("nested".to_string()),
+                group_path: None,
+                frozen: false,
+            })
+            .expect("watch should be added");
+
+        let write = engine.write_watch_value(&WriteWatchRequest {
+            address: base_address,
+            value_type: ValueType::I32,
+            value: "999".to_string(),
+        });
+        assert_eq!(write.status, WriteStatus::Ok);
+        assert_eq!(*target, 999);
+    }
+
+    #[test]
     fn pointer_scan_finds_chain_and_revalidate_marks_invalid() {
         let mut leaf = Box::new(123_u64);
         let leaf_address = (&mut *leaf as *mut u64) as u64;
@@ -2646,9 +3221,12 @@ mod tests {
         engine
             .add_watch(WatchEntry {
                 address,
+                address_expression: None,
+                pointer_offsets: None,
                 value_type: ValueType::I32,
                 value: "777".to_string(),
                 alias: Some("locked".to_string()),
+                group_path: None,
                 frozen: true,
             })
             .expect("watch should be added");
@@ -2762,9 +3340,12 @@ mod tests {
         engine
             .add_watch(WatchEntry {
                 address,
+                address_expression: None,
+                pointer_offsets: None,
                 value_type: ValueType::I32,
                 value: "41".to_string(),
                 alias: Some("before".to_string()),
+                group_path: None,
                 frozen: false,
             })
             .expect("watch should be added");
@@ -2792,9 +3373,12 @@ mod tests {
         engine
             .add_watch(WatchEntry {
                 address,
+                address_expression: None,
+                pointer_offsets: None,
                 value_type: ValueType::I32,
                 value: "12".to_string(),
                 alias: Some("slot-a".to_string()),
+                group_path: Some(vec!["Player".to_string(), "Stats".to_string()]),
                 frozen: false,
             })
             .expect("watch should be added");
@@ -2807,6 +3391,52 @@ mod tests {
         let restored = engine.load_watch_table(&path).expect("load should succeed");
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].alias.as_deref(), Some("slot-a"));
+        assert_eq!(
+            restored[0].group_path.as_deref(),
+            Some(&["Player".to_string(), "Stats".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn save_watch_table_overwrite_creates_backup_file() {
+        let fixture = Box::new(41_i32);
+        let address = (&*fixture as *const i32) as u64;
+
+        let mut engine = bootstrap_engine();
+        engine
+            .add_watch(WatchEntry {
+                address,
+                address_expression: None,
+                pointer_offsets: None,
+                value_type: ValueType::I32,
+                value: "41".to_string(),
+                alias: Some("slot-backup".to_string()),
+                group_path: None,
+                frozen: false,
+            })
+            .expect("watch should be added");
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("watch-overwrite.memtable.json");
+        engine.save_watch_table(&path).expect("first save should succeed");
+        let first_content = fs::read_to_string(&path).expect("first content should be readable");
+
+        engine
+            .update_watch(&UpdateWatchRequest {
+                address,
+                value_type: ValueType::I32,
+                value: "99".to_string(),
+                alias: Some("slot-backup".to_string()),
+            })
+            .expect("watch update should succeed");
+        engine
+            .save_watch_table(&path)
+            .expect("second save should succeed");
+
+        let backup_path = backup_path_for(&path).expect("backup path should resolve");
+        assert!(backup_path.exists(), "backup file should exist");
+        let backup_content = fs::read_to_string(&backup_path).expect("backup should be readable");
+        assert_eq!(backup_content, first_content);
     }
 
     #[test]
@@ -2818,9 +3448,12 @@ mod tests {
         engine
             .add_watch(WatchEntry {
                 address,
+                address_expression: None,
+                pointer_offsets: None,
                 value_type: ValueType::I32,
                 value: "27".to_string(),
                 alias: Some("checksum".to_string()),
+                group_path: None,
                 frozen: false,
             })
             .expect("watch should be added");
@@ -2857,9 +3490,12 @@ mod tests {
             address,
             WatchEntry {
                 address,
+                address_expression: None,
+                pointer_offsets: None,
                 value_type: ValueType::I32,
                 value: "88".to_string(),
                 alias: Some("legacy".to_string()),
+                group_path: None,
                 frozen: false,
             },
         );
@@ -2888,9 +3524,12 @@ mod tests {
         engine
             .add_watch(WatchEntry {
                 address,
+                address_expression: None,
+                pointer_offsets: None,
                 value_type: ValueType::I32,
                 value: "39".to_string(),
                 alias: Some("valid".to_string()),
+                group_path: None,
                 frozen: false,
             })
             .expect("watch should be added");
@@ -2925,6 +3564,244 @@ mod tests {
     }
 
     #[test]
+    fn load_cheat_engine_table_imports_supported_entries() {
+        let fixture = Box::new(777_i32);
+        let address = (&*fixture as *const i32) as u64;
+
+        let xml = format!(
+            r#"
+<CheatTable>
+  <CheatEntries>
+    <CheatEntry>
+      <Description>"Money"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>{address:X}</Address>
+      <LastState Value="777" />
+    </CheatEntry>
+    <CheatEntry>
+      <Description>"Unsupported Script"</Description>
+      <VariableType>Auto Assembler</VariableType>
+      <AssemblerScript>[ENABLE]</AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>
+"#
+        );
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("sample.ct");
+        fs::write(&path, xml).expect("write ct fixture");
+
+        let mut engine = bootstrap_engine();
+        let summary = engine
+            .load_cheat_engine_table(&path)
+            .expect("ct import should succeed");
+
+        assert_eq!(summary.imported, 1);
+        assert_eq!(summary.skipped, 1);
+        assert!(!summary.warnings.is_empty());
+
+        let watches = engine.list_watch().expect("watches should list");
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].alias.as_deref(), Some("Money"));
+    }
+
+    #[test]
+    fn load_cheat_engine_table_merges_duplicate_addresses() {
+        let fixture = Box::new(100_i32);
+        let address = (&*fixture as *const i32) as u64;
+
+        let xml = format!(
+            r#"
+<CheatTable>
+  <CheatEntries>
+    <CheatEntry>
+      <Description>"FirstAlias"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>{address:X}</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <Description>"FinalAlias"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>{address:X}</Address>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>
+"#
+        );
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("duplicates.ct");
+        fs::write(&path, xml).expect("write ct fixture");
+
+        let mut engine = bootstrap_engine();
+        let summary = engine
+            .load_cheat_engine_table(&path)
+            .expect("ct import should succeed");
+
+        assert_eq!(summary.imported, 1);
+        assert!(summary.warnings.iter().any(|line| line.contains("duplicated")));
+
+        let watches = engine.list_watch().expect("watches should list");
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].alias.as_deref(), Some("FinalAlias"));
+    }
+
+    #[test]
+    fn load_cheat_engine_table_keeps_unresolved_module_entries() {
+        let xml = r#"
+<CheatTable>
+  <CheatEntries>
+    <CheatEntry>
+      <Description>"ModuleA"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>DefinitelyMissingModuleA.exe+10</Address>
+      <LastState Value="77" />
+    </CheatEntry>
+    <CheatEntry>
+      <Description>"ModuleB"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>DefinitelyMissingModuleB.exe+20</Address>
+      <LastState Value="88" />
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>
+"#;
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("unresolved-modules.ct");
+        fs::write(&path, xml).expect("write ct fixture");
+
+        let mut engine = bootstrap_engine();
+        let summary = engine
+            .load_cheat_engine_table(&path)
+            .expect("ct import should succeed");
+
+        assert_eq!(summary.imported, 2);
+        assert!(summary.warnings.iter().any(|line| line.contains("unresolved module")));
+
+        let watches = engine.list_watch().expect("watches should list");
+        assert_eq!(watches.len(), 2);
+        assert_ne!(watches[0].address, watches[1].address);
+        assert_eq!(watches[0].alias.as_deref(), Some("ModuleB"));
+        assert_eq!(watches[1].alias.as_deref(), Some("ModuleA"));
+    }
+
+    #[test]
+    fn save_cheat_engine_table_writes_xml_with_module_expression() {
+        let fixture = Box::new(90_i32);
+        let address = (&*fixture as *const i32) as u64;
+
+        let mut engine = bootstrap_engine();
+        engine
+            .add_watch(WatchEntry {
+                address,
+                address_expression: Some("Game.exe+1234".to_string()),
+                pointer_offsets: Some(vec![16, -8]),
+                value_type: ValueType::I32,
+                value: "90".to_string(),
+                alias: Some("Money".to_string()),
+                group_path: None,
+                frozen: false,
+            })
+            .expect("watch should be added");
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("table.ct");
+        engine
+            .save_cheat_engine_table(&path)
+            .expect("ct save should succeed");
+
+        let xml = fs::read_to_string(&path).expect("ct file should be readable");
+        assert!(xml.contains("<CheatTable>"));
+        assert!(xml.contains("<Address>Game.exe+1234</Address>"));
+        assert!(xml.contains("<Offset>10</Offset>"));
+        assert!(xml.contains("<Offset>-8</Offset>"));
+    }
+
+    #[test]
+    fn save_cheat_engine_table_overwrite_creates_backup_file() {
+        let fixture = Box::new(111_i32);
+        let address = (&*fixture as *const i32) as u64;
+
+        let mut engine = bootstrap_engine();
+        engine
+            .add_watch(WatchEntry {
+                address,
+                address_expression: None,
+                pointer_offsets: None,
+                value_type: ValueType::I32,
+                value: "111".to_string(),
+                alias: Some("Money".to_string()),
+                group_path: None,
+                frozen: false,
+            })
+            .expect("watch should be added");
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("watch-overwrite.ct");
+        engine
+            .save_cheat_engine_table(&path)
+            .expect("first ct save should succeed");
+        let first_xml = fs::read_to_string(&path).expect("first xml should be readable");
+
+        engine
+            .update_watch(&UpdateWatchRequest {
+                address,
+                value_type: ValueType::I32,
+                value: "222".to_string(),
+                alias: Some("Money".to_string()),
+            })
+            .expect("watch update should succeed");
+        engine
+            .save_cheat_engine_table(&path)
+            .expect("second ct save should succeed");
+
+        let backup_path = backup_path_for(&path).expect("backup path should resolve");
+        assert!(backup_path.exists(), "backup ct file should exist");
+        let backup_xml = fs::read_to_string(&backup_path).expect("backup xml should be readable");
+        assert_eq!(backup_xml, first_xml);
+    }
+
+    #[test]
+    fn pointer_watch_write_updates_resolved_target() {
+        let mut target = 111_i32;
+        let target_address = (&mut target as *mut i32) as u64;
+
+        let mut level1: usize = target_address as usize;
+        let level1_address = (&mut level1 as *mut usize) as u64;
+
+        let mut base: usize = level1_address as usize;
+        let base_address = (&mut base as *mut usize) as u64;
+
+        let mut engine = bootstrap_engine();
+        engine
+            .add_watch(WatchEntry {
+                address: base_address,
+                address_expression: Some(format!("0x{base_address:X}")),
+                pointer_offsets: Some(vec![0, 0]),
+                value_type: ValueType::I32,
+                value: "111".to_string(),
+                alias: Some("ptr".to_string()),
+                group_path: None,
+                frozen: false,
+            })
+            .expect("pointer watch should be added");
+
+        let write = engine.write_watch_value(&WriteWatchRequest {
+            address: base_address,
+            value_type: ValueType::I32,
+            value: "999".to_string(),
+        });
+        assert_eq!(write.status, WriteStatus::Ok);
+        assert_eq!(target, 999);
+
+        let listed = engine.list_watch().expect("watch listing should succeed");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].value, "999");
+    }
+
+    #[test]
     fn freeze_loop_stability_under_load() {
         let mut fixtures = vec![0_i32; 512];
         let base_address = fixtures.as_mut_ptr() as u64;
@@ -2935,9 +3812,12 @@ mod tests {
             engine
                 .add_watch(WatchEntry {
                     address,
+                    address_expression: None,
+                    pointer_offsets: None,
                     value_type: ValueType::I32,
                     value: (10_000 + idx as i32).to_string(),
                     alias: Some(format!("slot-{idx}")),
+                    group_path: None,
                     frozen: true,
                 })
                 .expect("frozen watch should be added");

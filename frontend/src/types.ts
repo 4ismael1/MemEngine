@@ -75,6 +75,12 @@ export interface WriteMemoryRequest {
   value: string;
 }
 
+export interface WriteWatchRequest {
+  address: number;
+  value_type: ValueType;
+  value: string;
+}
+
 export type WriteStatus = "ok" | "error";
 
 export interface WriteMemoryResult {
@@ -87,9 +93,12 @@ export interface WriteMemoryResult {
 
 export interface WatchEntry {
   address: number;
+  address_expression?: string | null;
+  pointer_offsets?: number[] | null;
   value_type: ValueType;
   value: string;
   alias?: string | null;
+  group_path?: string[] | null;
   frozen: boolean;
 }
 
@@ -120,4 +129,11 @@ export interface PointerCandidate {
 export interface PointerScanResults {
   total: number;
   rows: PointerCandidate[];
+}
+
+export interface CtImportSummary {
+  imported: number;
+  skipped: number;
+  warnings: string[];
+  entries: WatchEntry[];
 }

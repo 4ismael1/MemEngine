@@ -5,8 +5,9 @@ use tauri::{AppHandle, Manager, State};
 use crate::{
     engine::{Engine, SharedState},
     models::{
-        PagedScanResults, PointerScanRequest, PointerScanResults, ProcessSummary, ScanRequest,
-        SessionInfo, UpdateWatchRequest, WatchEntry, WriteMemoryRequest, WriteMemoryResult,
+        CtImportSummary, PagedScanResults, PointerScanRequest, PointerScanResults, ProcessSummary,
+        ScanRequest, SessionInfo, UpdateWatchRequest, WatchEntry, WriteMemoryRequest,
+        WriteMemoryResult, WriteWatchRequest,
     },
 };
 
@@ -28,14 +29,38 @@ fn default_table_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_dir(app)?.join("default.memtable.json"))
 }
 
-fn validate_table_file_name(path: &Path) -> Result<(), String> {
+fn default_cheat_table_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("default.ct"))
+}
+
+#[derive(Clone, Copy)]
+enum TablePathMode {
+    SaveJson,
+    SaveCt,
+    LoadAny,
+}
+
+fn validate_table_file_name(path: &Path, mode: TablePathMode) -> Result<(), String> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "invalid table file name".to_string())?;
     let lower = file_name.to_ascii_lowercase();
-    if !(lower.ends_with(".memtable.json") || lower.ends_with(".json")) {
-        return Err("table file must end with .memtable.json or .json".to_string());
+    let valid = match mode {
+        TablePathMode::SaveJson => lower.ends_with(".memtable.json") || lower.ends_with(".json"),
+        TablePathMode::SaveCt => lower.ends_with(".ct"),
+        TablePathMode::LoadAny => {
+            lower.ends_with(".memtable.json") || lower.ends_with(".json") || lower.ends_with(".ct")
+        }
+    };
+
+    if !valid {
+        let requirement = match mode {
+            TablePathMode::SaveJson => ".memtable.json or .json",
+            TablePathMode::SaveCt => ".ct",
+            TablePathMode::LoadAny => ".memtable.json, .json, or .ct",
+        };
+        return Err(format!("table file must end with {requirement}"));
     }
     Ok(())
 }
@@ -44,15 +69,22 @@ fn resolve_table_path(
     app: &AppHandle,
     requested_path: Option<String>,
     create_parent: bool,
+    mode: TablePathMode,
 ) -> Result<PathBuf, String> {
     let base_dir = app_data_dir(app)?;
     let Some(raw_path) = requested_path else {
-        return default_table_path(app);
+        return match mode {
+            TablePathMode::SaveCt => default_cheat_table_path(app),
+            TablePathMode::SaveJson | TablePathMode::LoadAny => default_table_path(app),
+        };
     };
 
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
-        return default_table_path(app);
+        return match mode {
+            TablePathMode::SaveCt => default_cheat_table_path(app),
+            TablePathMode::SaveJson | TablePathMode::LoadAny => default_table_path(app),
+        };
     }
 
     let mut candidate = PathBuf::from(trimmed);
@@ -66,10 +98,17 @@ fn resolve_table_path(
     }
 
     if candidate.extension().is_none() {
-        candidate.set_extension("memtable.json");
+        match mode {
+            TablePathMode::SaveCt => {
+                candidate.set_extension("ct");
+            }
+            TablePathMode::SaveJson | TablePathMode::LoadAny => {
+                candidate.set_extension("memtable.json");
+            }
+        }
     }
 
-    validate_table_file_name(&candidate)?;
+    validate_table_file_name(&candidate, mode)?;
 
     if candidate
         .components()
@@ -99,7 +138,7 @@ pub fn pick_save_watch_table_path(app: AppHandle) -> Result<Option<String>, Stri
         .save_file();
 
     if let Some(path) = picked {
-        validate_table_file_name(&path)?;
+        validate_table_file_name(&path, TablePathMode::SaveJson)?;
         return Ok(Some(path.display().to_string()));
     }
 
@@ -112,10 +151,28 @@ pub fn pick_load_watch_table_path(app: AppHandle) -> Result<Option<String>, Stri
     let picked = rfd::FileDialog::new()
         .set_directory(&default_dir)
         .add_filter("MemEngine table", &["json"])
+        .add_filter("Cheat Engine table", &["ct"])
         .pick_file();
 
     if let Some(path) = picked {
-        validate_table_file_name(&path)?;
+        validate_table_file_name(&path, TablePathMode::LoadAny)?;
+        return Ok(Some(path.display().to_string()));
+    }
+
+    Ok(None)
+}
+
+#[tauri::command]
+pub fn pick_save_cheat_engine_table_path(app: AppHandle) -> Result<Option<String>, String> {
+    let default_dir = app_data_dir(&app)?;
+    let picked = rfd::FileDialog::new()
+        .set_directory(&default_dir)
+        .set_file_name("watch-table.ct")
+        .add_filter("Cheat Engine table", &["ct"])
+        .save_file();
+
+    if let Some(path) = picked {
+        validate_table_file_name(&path, TablePathMode::SaveCt)?;
         return Ok(Some(path.display().to_string()));
     }
 
@@ -255,6 +312,15 @@ pub fn write_memory(
 }
 
 #[tauri::command]
+pub fn write_watch_value(
+    state: State<'_, SharedState>,
+    request: WriteWatchRequest,
+) -> Result<WriteMemoryResult, String> {
+    let mut engine = state.engine.lock();
+    Ok(engine.write_watch_value(&request))
+}
+
+#[tauri::command]
 pub fn add_watch(state: State<'_, SharedState>, entry: WatchEntry) -> Result<WatchEntry, String> {
     let mut engine = state.engine.lock();
     to_message(engine.add_watch(entry))
@@ -303,7 +369,7 @@ pub fn save_watch_table(
     app: AppHandle,
     path: Option<String>,
 ) -> Result<String, String> {
-    let path = resolve_table_path(&app, path, true)?;
+    let path = resolve_table_path(&app, path, true, TablePathMode::SaveJson)?;
     let engine = state.engine.lock();
     to_message(engine.save_watch_table(&path))?;
     Ok(path.display().to_string())
@@ -315,10 +381,44 @@ pub fn load_watch_table(
     app: AppHandle,
     path: Option<String>,
 ) -> Result<Vec<WatchEntry>, String> {
-    let path = resolve_table_path(&app, path, false)?;
+    let path = resolve_table_path(&app, path, false, TablePathMode::LoadAny)?;
     if !path.exists() {
         return Ok(Vec::new());
     }
     let mut engine = state.engine.lock();
     to_message(engine.load_watch_table(&path))
+}
+
+#[tauri::command]
+pub fn save_cheat_engine_table(
+    state: State<'_, SharedState>,
+    app: AppHandle,
+    path: Option<String>,
+) -> Result<String, String> {
+    let path = resolve_table_path(&app, path, true, TablePathMode::SaveCt)?;
+    let engine = state.engine.lock();
+    to_message(engine.save_cheat_engine_table(&path))?;
+    Ok(path.display().to_string())
+}
+
+#[tauri::command]
+pub fn load_cheat_engine_table(
+    state: State<'_, SharedState>,
+    app: AppHandle,
+    path: String,
+) -> Result<CtImportSummary, String> {
+    let resolved = resolve_table_path(&app, Some(path), false, TablePathMode::LoadAny)?;
+    let is_ct = resolved
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ct"));
+    if !is_ct {
+        return Err("Cheat Engine import requires a .ct file".to_string());
+    }
+    if !resolved.exists() {
+        return Err("Cheat Engine table file was not found".to_string());
+    }
+
+    let mut engine = state.engine.lock();
+    to_message(engine.load_cheat_engine_table(&resolved))
 }

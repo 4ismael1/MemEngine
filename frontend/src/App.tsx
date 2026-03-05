@@ -71,10 +71,29 @@ type ColumnResizeState = {
   startWidth: number;
 } | null;
 
+type WatchDisplayRow =
+  | {
+      kind: "group";
+      key: string;
+      depth: number;
+      label: string;
+      childCount: number;
+      hidden: boolean;
+    }
+  | {
+      kind: "entry";
+      key: string;
+      watch: WatchEntry;
+      depth: number;
+      hidden: boolean;
+    };
+
 type StatusTone = "neutral" | "success" | "warn" | "info";
 type StatusOptions = {
   autoClearMs?: number;
 };
+
+const WATCH_GROUP_KEY_SEPARATOR = "\u241F";
 
 function formatAddress(address: number): string {
   return `0x${address.toString(16).toUpperCase()}`;
@@ -87,6 +106,24 @@ function formatOffsets(offsets: number[]): string {
   return offsets
     .map((offset) => (offset >= 0 ? `+0x${offset.toString(16).toUpperCase()}` : `-0x${Math.abs(offset).toString(16).toUpperCase()}`))
     .join(", ");
+}
+
+function formatWatchAddress(watch: WatchEntry): string {
+  const expression = watch.address_expression?.trim();
+  if (expression && expression.length > 0) {
+    return expression;
+  }
+  return formatAddress(watch.address);
+}
+
+function normalizeWatchGroupPath(watch: WatchEntry): string[] {
+  return (watch.group_path ?? [])
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+}
+
+function toWatchGroupKey(path: string[]): string {
+  return path.join(WATCH_GROUP_KEY_SEPARATOR);
 }
 
 function modeLabel(mode: ScanMode): string {
@@ -112,6 +149,25 @@ function tableDisplayName(path: string | null): string | null {
   const chunks = normalized.split("/");
   const candidate = chunks[chunks.length - 1]?.trim();
   return candidate && candidate.length > 0 ? candidate : path;
+}
+
+function canonicalCtPath(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed) {
+    return "watch-table.ct";
+  }
+
+  const normalized = trimmed.toLowerCase();
+  if (normalized.endsWith(".ct")) {
+    return trimmed;
+  }
+  if (normalized.endsWith(".memtable.json")) {
+    return `${trimmed.slice(0, -".memtable.json".length)}.ct`;
+  }
+  if (normalized.endsWith(".json")) {
+    return `${trimmed.slice(0, -".json".length)}.ct`;
+  }
+  return `${trimmed}.ct`;
 }
 
 function toWatchDraft(watch: WatchEntry): WatchDraft {
@@ -171,6 +227,8 @@ export default function App() {
 
   const [watchList, setWatchList] = useState<WatchEntry[]>([]);
   const [watchDrafts, setWatchDrafts] = useState<Record<number, WatchDraft>>({});
+  const [collapsedWatchGroups, setCollapsedWatchGroups] = useState<Record<string, boolean>>({});
+  const [selectedWatchAddresses, setSelectedWatchAddresses] = useState<Record<number, boolean>>({});
 
   const [writeValues, setWriteValues] = useState<Record<number, string>>({});
   const [writeResults, setWriteResults] = useState<Record<number, WriteMemoryResult>>({});
@@ -189,6 +247,7 @@ export default function App() {
   const [status, setStatus] = useState<string>("Ready");
   const [statusTone, setStatusTone] = useState<StatusTone>("neutral");
   const [statusPulseKey, setStatusPulseKey] = useState(0);
+  const [ctImportWarnings, setCtImportWarnings] = useState<string[]>([]);
   const [activeTablePath, setActiveTablePath] = useState<string | null>(null);
   const [manualAddress, setManualAddress] = useState("");
   const [manualValue, setManualValue] = useState("");
@@ -254,6 +313,69 @@ export default function App() {
     () => (scanRequest.value_type === "byte_array" ? BYTE_ARRAY_SCAN_MODES : SCAN_MODES),
     [scanRequest.value_type]
   );
+  const watchDisplayRows = useMemo<WatchDisplayRow[]>(() => {
+    if (watchList.length === 0) {
+      return [];
+    }
+
+    const sorted = [...watchList].sort((left, right) => {
+      const leftPath = normalizeWatchGroupPath(left).join("\u0001");
+      const rightPath = normalizeWatchGroupPath(right).join("\u0001");
+      return leftPath.localeCompare(rightPath) || left.address - right.address;
+    });
+
+    const groupCounts = new Map<string, number>();
+    for (const watch of sorted) {
+      const path = normalizeWatchGroupPath(watch);
+      for (let depth = 0; depth < path.length; depth += 1) {
+        const key = toWatchGroupKey(path.slice(0, depth + 1));
+        groupCounts.set(key, (groupCounts.get(key) ?? 0) + 1);
+      }
+    }
+
+    const seenGroups = new Set<string>();
+    const rows: WatchDisplayRow[] = [];
+
+    for (const watch of sorted) {
+      const path = normalizeWatchGroupPath(watch);
+      let hiddenByAncestor = false;
+
+      for (let depth = 0; depth < path.length; depth += 1) {
+        const partial = path.slice(0, depth + 1);
+        const key = toWatchGroupKey(partial);
+        if (!seenGroups.has(key)) {
+          rows.push({
+            kind: "group",
+            key,
+            depth,
+            label: path[depth] ?? "Group",
+            childCount: groupCounts.get(key) ?? 0,
+            hidden: hiddenByAncestor
+          });
+          seenGroups.add(key);
+        }
+        if (collapsedWatchGroups[key]) {
+          hiddenByAncestor = true;
+        }
+      }
+
+      rows.push({
+        kind: "entry",
+        key: `entry-${watch.address}`,
+        watch,
+        depth: path.length,
+        hidden: hiddenByAncestor
+      });
+    }
+
+    return rows;
+  }, [collapsedWatchGroups, watchList]);
+  const selectedWatches = useMemo(
+    () => watchList.filter((watch) => Boolean(selectedWatchAddresses[watch.address])),
+    [watchList, selectedWatchAddresses]
+  );
+  const selectedWatchCount = selectedWatches.length;
+  const allWatchesSelected = watchList.length > 0 && selectedWatchCount === watchList.length;
 
   useEffect(() => {
     if (!availableScanModes.includes(scanRequest.mode)) {
@@ -535,8 +657,26 @@ export default function App() {
     if (!activeTablePath || !hasAttachedProcess) {
       return;
     }
+
+    const normalizedPath = activeTablePath.toLowerCase().trim();
     try {
-      await api.saveWatchTable(activeTablePath);
+      if (normalizedPath.endsWith(".ct")) {
+        await api.saveCheatEngineTable(activeTablePath);
+        return;
+      }
+      if (normalizedPath.endsWith(".json")) {
+        const migratedPath = canonicalCtPath(activeTablePath);
+        const savedPath = await api.saveCheatEngineTable(migratedPath);
+        if (savedPath !== activeTablePath) {
+          setActiveTablePath(savedPath);
+        }
+        return;
+      }
+      const fallbackPath = canonicalCtPath(activeTablePath);
+      const savedPath = await api.saveCheatEngineTable(fallbackPath);
+      if (savedPath !== activeTablePath) {
+        setActiveTablePath(savedPath);
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Project autosave failed"
@@ -583,6 +723,50 @@ export default function App() {
         next[watch.address] = prev[watch.address] ?? toWatchDraft(watch);
       }
       return next;
+    });
+  }, [watchList]);
+
+  useEffect(() => {
+    const validKeys = new Set<string>();
+    for (const watch of watchList) {
+      const path = normalizeWatchGroupPath(watch);
+      for (let depth = 0; depth < path.length; depth += 1) {
+        validKeys.add(toWatchGroupKey(path.slice(0, depth + 1)));
+      }
+    }
+
+    setCollapsedWatchGroups((prev) => {
+      const next: Record<string, boolean> = {};
+      let changed = false;
+      for (const [key, value] of Object.entries(prev)) {
+        if (validKeys.has(key)) {
+          next[key] = value;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [watchList]);
+
+  useEffect(() => {
+    const validAddresses = new Set(watchList.map((watch) => watch.address));
+    setSelectedWatchAddresses((prev) => {
+      const next: Record<number, boolean> = {};
+      let changed = false;
+      for (const [key, selected] of Object.entries(prev)) {
+        const address = Number(key);
+        if (Number.isNaN(address)) {
+          changed = true;
+          continue;
+        }
+        if (validAddresses.has(address) && selected) {
+          next[address] = true;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
     });
   }, [watchList]);
 
@@ -644,12 +828,12 @@ export default function App() {
   async function saveTableWithDialog() {
     setBusy(true); setError(null);
     try {
-      const selectedPath = await api.pickSaveWatchTablePath();
+      const selectedPath = await api.pickSaveCheatEngineTablePath();
       if (!selectedPath) {
         announceStatus("Save canceled", "warn");
         return;
       }
-      const savedPath = await api.saveWatchTable(selectedPath);
+      const savedPath = await api.saveCheatEngineTable(selectedPath);
       setActiveTablePath(savedPath);
       announceStatus(`Table saved: ${savedPath}`, "success");
     } catch (err) {
@@ -667,14 +851,46 @@ export default function App() {
         announceStatus("Load canceled", "warn");
         return;
       }
+
+      const isCheatTable = selectedPath.toLowerCase().endsWith(".ct");
+      if (isCheatTable) {
+        const summary = await api.loadCheatEngineTable(selectedPath);
+        setActiveTablePath(selectedPath);
+        setCtImportWarnings(summary.warnings);
+        setWatchDrafts({});
+        setCollapsedWatchGroups({});
+        setSelectedWatchAddresses({});
+        setWatchList(summary.entries);
+        seedWatchSnapshots(summary.entries);
+        applyWatchDiff(summary.entries);
+        await refreshWatch();
+
+        const tone = summary.skipped > 0 ? "warn" : "success";
+        const message =
+          summary.skipped > 0
+            ? `CT imported: ${summary.imported} entries (${summary.skipped} skipped)`
+            : `CT imported: ${summary.imported} entries`;
+        announceStatus(message, tone, { autoClearMs: 4800 });
+        return;
+      }
+
       const loaded = await api.loadWatchTable(selectedPath);
-      setActiveTablePath(selectedPath);
+      const migratedPath = canonicalCtPath(selectedPath);
+      const savedCtPath = await api.saveCheatEngineTable(migratedPath);
+      setActiveTablePath(savedCtPath);
+      setCtImportWarnings([]);
       setWatchDrafts({});
+      setCollapsedWatchGroups({});
+      setSelectedWatchAddresses({});
       setWatchList(loaded);
       seedWatchSnapshots(loaded);
       applyWatchDiff(loaded);
       await refreshWatch();
-      announceStatus(`Table loaded: ${loaded.length} entries`, "success");
+      announceStatus(
+        `Legacy table migrated to CT: ${savedCtPath} (${loaded.length} entries)`,
+        "warn",
+        { autoClearMs: 5200 }
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load table");
     } finally {
@@ -705,7 +921,7 @@ export default function App() {
   async function writeWatchDraft(watch: WatchEntry) {
     const draft = watchDrafts[watch.address] ?? toWatchDraft(watch);
     const valueToWrite = draft.value.trim() ? draft.value : watch.value;
-    const writeResult = await api.writeMemory({
+    const writeResult = await api.writeWatchValue({
       address: watch.address, value_type: draft.value_type, value: valueToWrite
     });
     storeWriteResult(watch.address, writeResult);
@@ -718,6 +934,116 @@ export default function App() {
       });
       await Promise.all([refreshResultsIfScanExists(), refreshWatch()]);
       await autosaveActiveTable();
+    }
+  }
+
+  function toggleWatchSelected(address: number, selected: boolean) {
+    setSelectedWatchAddresses((prev) => {
+      if (!selected) {
+        if (!prev[address]) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[address];
+        return next;
+      }
+      return { ...prev, [address]: true };
+    });
+  }
+
+  function setAllWatchSelected(selected: boolean) {
+    if (!selected) {
+      setSelectedWatchAddresses({});
+      return;
+    }
+    const next: Record<number, boolean> = {};
+    for (const watch of watchList) {
+      next[watch.address] = true;
+    }
+    setSelectedWatchAddresses(next);
+  }
+
+  async function batchSetWatchFrozen(frozen: boolean) {
+    if (selectedWatches.length === 0) {
+      throw new Error("Select at least one watch entry first.");
+    }
+
+    const outcomes = await Promise.allSettled(
+      selectedWatches.map(async (watch) => {
+        await api.setWatchFrozen(watch.address, frozen);
+      })
+    );
+    const failed = outcomes.filter((result) => result.status === "rejected").length;
+    const succeeded = outcomes.length - failed;
+    if (succeeded > 0) {
+      await refreshWatch();
+      await autosaveActiveTable();
+    }
+    if (failed > 0) {
+      throw new Error(
+        `Batch ${frozen ? "freeze" : "unfreeze"} completed with errors (${succeeded}/${outcomes.length} succeeded).`
+      );
+    }
+  }
+
+  async function batchRemoveSelectedWatches() {
+    if (selectedWatches.length === 0) {
+      throw new Error("Select at least one watch entry first.");
+    }
+
+    const outcomes = await Promise.allSettled(
+      selectedWatches.map(async (watch) => {
+        await api.removeWatch(watch.address);
+        delete watchInitialRef.current[watch.address];
+      })
+    );
+    const failed = outcomes.filter((result) => result.status === "rejected").length;
+    const succeeded = outcomes.length - failed;
+    if (succeeded > 0) {
+      await refreshWatch();
+      await autosaveActiveTable();
+    }
+    setSelectedWatchAddresses({});
+    if (failed > 0) {
+      throw new Error(`Batch remove completed with errors (${succeeded}/${outcomes.length} succeeded).`);
+    }
+  }
+
+  async function batchWriteSelectedWatches() {
+    if (selectedWatches.length === 0) {
+      throw new Error("Select at least one watch entry first.");
+    }
+
+    let succeeded = 0;
+    for (const watch of selectedWatches) {
+      const draft = watchDrafts[watch.address] ?? toWatchDraft(watch);
+      const valueToWrite = draft.value.trim() ? draft.value : watch.value;
+      const result = await api.writeWatchValue({
+        address: watch.address,
+        value_type: draft.value_type,
+        value: valueToWrite
+      });
+      storeWriteResult(watch.address, result);
+      if (result.status !== "ok") {
+        continue;
+      }
+      await api.updateWatch({
+        address: watch.address,
+        alias: draft.alias.trim() ? draft.alias.trim() : null,
+        value_type: draft.value_type,
+        value: valueToWrite
+      });
+      succeeded += 1;
+    }
+
+    if (succeeded > 0) {
+      await Promise.all([refreshResultsIfScanExists(), refreshWatch()]);
+      await autosaveActiveTable();
+    }
+    if (succeeded !== selectedWatches.length) {
+      throw new Error(
+        `Batch write completed with errors (${succeeded}/${selectedWatches.length} succeeded).`
+      );
     }
   }
 
@@ -846,8 +1172,9 @@ export default function App() {
                     await api.detachProcess();
                     setSession(null);
                     setActiveTablePath(null);
+                    setCtImportWarnings([]);
                     setScanPage({ total: 0, page: 0, page_size: DEFAULT_PAGE_SIZE, rows: [] });
-                    setWatchList([]); setWatchDrafts({}); resetWriteResultState(); setWriteValues({});
+                    setWatchList([]); setWatchDrafts({}); setCollapsedWatchGroups({}); setSelectedWatchAddresses({}); resetWriteResultState(); setWriteValues({});
                     setPointerResults({ total: 0, rows: [] });
                     setPointerTarget("");
                     setPointerExpanded(false);
@@ -1542,6 +1869,78 @@ export default function App() {
           </button>
         </div>
 
+        <div className="watch-batch-row">
+          <button
+            className="btn-sm"
+            disabled={busy || !hasAttachedProcess || watchList.length === 0}
+            onClick={() => setAllWatchSelected(!allWatchesSelected)}
+          >
+            {allWatchesSelected ? "Unselect All" : "Select All"}
+          </button>
+          <button
+            className="btn-sm"
+            disabled={busy || selectedWatchCount === 0}
+            onClick={() => setAllWatchSelected(false)}
+          >
+            Clear
+          </button>
+          <span className="watch-batch-count">{selectedWatchCount} selected</span>
+          <span className="spacer" />
+          <button
+            className="btn-sm"
+            disabled={busy || selectedWatchCount === 0}
+            onClick={() =>
+              void runAction("Batch write completed", () => batchWriteSelectedWatches())
+            }
+          >
+            Write Selected
+          </button>
+          <button
+            className="btn-sm btn-accent"
+            disabled={busy || selectedWatchCount === 0}
+            onClick={() =>
+              void runAction("Batch freeze completed", () => batchSetWatchFrozen(true))
+            }
+          >
+            Freeze Selected
+          </button>
+          <button
+            className="btn-sm"
+            disabled={busy || selectedWatchCount === 0}
+            onClick={() =>
+              void runAction("Batch unfreeze completed", () => batchSetWatchFrozen(false))
+            }
+          >
+            Unfreeze Selected
+          </button>
+          <button
+            className="btn-sm btn-danger"
+            disabled={busy || selectedWatchCount === 0}
+            onClick={() =>
+              void runAction("Batch remove completed", () => batchRemoveSelectedWatches())
+            }
+          >
+            Remove Selected
+          </button>
+        </div>
+
+        {ctImportWarnings.length > 0 && (
+          <div className="ct-warning-panel" role="status" aria-live="polite">
+            <div className="ct-warning-head">
+              <strong>CT import warnings ({ctImportWarnings.length})</strong>
+              <button className="btn-sm" onClick={() => setCtImportWarnings([])}>
+                Dismiss
+              </button>
+            </div>
+            <ul className="ct-warning-list">
+              {ctImportWarnings.slice(0, 4).map((warning, index) => (
+                <li key={`ct-warning-${index}`}>{warning}</li>
+              ))}
+              {ctImportWarnings.length > 4 && <li>{`... ${ctImportWarnings.length - 4} more`}</li>}
+            </ul>
+          </div>
+        )}
+
         <div className="watch-scroll">
           <table className="tbl tbl-watch">
             <colgroup>
@@ -1565,20 +1964,68 @@ export default function App() {
               </tr>
             </thead>
             <tbody>
-              {watchList.length === 0 ? (
+              {watchDisplayRows.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="empty-msg">
                     No watch entries — add addresses from scan results
                   </td>
                 </tr>
               ) : (
-                watchList.map((watch) => {
+                watchDisplayRows.map((row) => {
+                  if (row.hidden) {
+                    return null;
+                  }
+
+                  if (row.kind === "group") {
+                    const collapsed = Boolean(collapsedWatchGroups[row.key]);
+                    return (
+                      <tr key={`group-${row.key}`} className="watch-group-row">
+                        <td colSpan={7}>
+                          <button
+                            type="button"
+                            className="watch-group-toggle"
+                            onClick={() =>
+                              setCollapsedWatchGroups((prev) => ({
+                                ...prev,
+                                [row.key]: !collapsed
+                              }))
+                            }
+                          >
+                            <span className="watch-group-chevron">{collapsed ? "+" : "-"}</span>
+                            <span
+                              className="watch-group-label"
+                              style={{ paddingLeft: `${row.depth * 12}px` }}
+                            >
+                              {row.label}
+                            </span>
+                            <span className="watch-group-meta">{row.childCount}</span>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  }
+
+                  const watch = row.watch;
                   const draft = watchDrafts[watch.address] ?? toWatchDraft(watch);
                   const writeResult = writeResults[watch.address];
                   const changed = watchChangedRows[watch.address] ?? false;
                   return (
-                    <tr key={watch.address} className={watch.frozen ? "frozen-row" : ""}>
-                      <td className="mono">{formatAddress(watch.address)}</td>
+                    <tr key={row.key} className={watch.frozen ? "frozen-row" : ""}>
+                      <td
+                        className="mono"
+                        title={
+                          watch.address_expression?.trim()
+                            ? `${watch.address_expression} (${formatAddress(watch.address)})`
+                            : undefined
+                        }
+                      >
+                        <span
+                          className="watch-entry-address"
+                          style={{ paddingLeft: `${row.depth * 12}px` }}
+                        >
+                          {formatWatchAddress(watch)}
+                        </span>
+                      </td>
                       <td>
                         <input
                           type="text"
@@ -1626,6 +2073,14 @@ export default function App() {
                       </td>
                       <td>
                         <div className="watch-acts">
+                          <label className="watch-select-toggle" title="Select for batch actions">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select watch ${formatWatchAddress(watch)}`}
+                              checked={Boolean(selectedWatchAddresses[watch.address])}
+                              onChange={(e) => toggleWatchSelected(watch.address, e.target.checked)}
+                            />
+                          </label>
                           <button
                             className="btn-sm"
                             disabled={busy}
@@ -1676,6 +2131,7 @@ export default function App() {
                               void runAction("Watch removed", async () => {
                                 await api.removeWatch(watch.address);
                                 delete watchInitialRef.current[watch.address];
+                                toggleWatchSelected(watch.address, false);
                                 await refreshWatch();
                                 await autosaveActiveTable();
                               })
@@ -1760,8 +2216,9 @@ export default function App() {
                       void runAction("Process attached", async () => {
                         const info = await api.attachProcess(process.pid);
                         setSession(info);
+                        setCtImportWarnings([]);
                         setScanPage({ total: 0, page: 0, page_size: DEFAULT_PAGE_SIZE, rows: [] });
-                        setWatchList([]); setWatchDrafts({}); resetWriteResultState(); setWriteValues({});
+                        setWatchList([]); setWatchDrafts({}); setCollapsedWatchGroups({}); setSelectedWatchAddresses({}); resetWriteResultState(); setWriteValues({});
                         setPointerResults({ total: 0, rows: [] });
                         setPointerTarget("");
                         setPointerExpanded(false);
@@ -1802,8 +2259,9 @@ export default function App() {
                   void runAction("Process attached", async () => {
                     const info = await api.attachProcess(selectedPid!);
                     setSession(info);
+                    setCtImportWarnings([]);
                     setScanPage({ total: 0, page: 0, page_size: DEFAULT_PAGE_SIZE, rows: [] });
-                    setWatchList([]); setWatchDrafts({}); resetWriteResultState(); setWriteValues({});
+                    setWatchList([]); setWatchDrafts({}); setCollapsedWatchGroups({}); setSelectedWatchAddresses({}); resetWriteResultState(); setWriteValues({});
                     setPointerResults({ total: 0, rows: [] });
                     setPointerTarget("");
                     setPointerExpanded(false);

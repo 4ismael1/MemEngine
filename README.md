@@ -7,9 +7,12 @@
 [![React](https://img.shields.io/badge/react-18-61DAFB?logo=react&logoColor=000)](frontend/package.json)
 [![TypeScript](https://img.shields.io/badge/typescript-5-3178C6?logo=typescript&logoColor=fff)](frontend/package.json)
 [![Tests](https://img.shields.io/badge/tests-vitest%20%2B%20cargo-2ea043)](#quality-gates)
+[![Release](https://img.shields.io/badge/release-v1.1.0-2563eb)](#)
 [![License](https://img.shields.io/badge/license-Apache--2.0-0b5fff)](LICENSE)
 
 MemEngine es una aplicacion de escritorio para escaneo y edicion de memoria en Windows, construida con Rust + Tauri y una UI compacta en React.
+
+Version actual de publicacion: `v1.1.0`.
 
 Su objetivo es ofrecer un flujo rapido y estable para pruebas locales/offline: adjuntar proceso, escanear valores, refinar resultados, editar memoria y mantener tablas de trabajo reutilizables.
 
@@ -29,7 +32,7 @@ graph LR
   API -->|Tauri invoke| CMD[src-tauri/src/commands.rs]
   CMD --> ENG[src-tauri/src/engine.rs]
   ENG --> WIN[Windows process/memory APIs]
-  ENG --> TABLE[Watch table JSON + checksum]
+  ENG --> TABLE[Cheat Engine CT table + legacy JSON compatibility]
   API -. web mode .-> MOCK[frontend/src/lib/mockBackend.ts]
 ```
 
@@ -65,7 +68,10 @@ graph LR
 - Escritura de memoria con resultado estructurado (`status`, `message`, `error_kind`, `error_code`).
 - Watch List editable (alias, tipo, valor) con freeze.
 - Pointer scan basico + revalidacion de cadenas.
-- Guardado/carga de tabla con integridad por checksum y compatibilidad legacy.
+- Guardado/carga de tabla en formato Cheat Engine (`.ct`) como formato principal.
+- Carga de tablas JSON legacy con migracion automatica a `.ct` para mantener un solo formato operativo.
+- Respaldo automatico `.bak` al sobrescribir tablas, para recovery rapido ante errores de guardado.
+- Warnings de importacion `.ct` visibles en UI para diagnosticar entradas omitidas o normalizadas.
 - Refresco en vivo configurable para resultados y watches.
 
 ## Modos de escaneo y tipos de valor

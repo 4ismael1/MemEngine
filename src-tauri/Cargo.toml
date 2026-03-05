@@ -1,6 +1,6 @@
 [package]
 name = "memengine"
-version = "1.0.0"
+version = "1.1.0"
 description = "Personal memory scanner desktop app"
 authors = ["MemEngine"]
 edition = "2021"
@@ -23,6 +23,7 @@ png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+roxmltree = "0.20"
 sysinfo = "0.33"
 tauri = { version = "2", features = [] }
 thiserror = "2"
@@ -32,6 +33,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_Graphics_Gdi",
   "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Memory",
   "Win32_System_Threading",
   "Win32_UI_Shell",

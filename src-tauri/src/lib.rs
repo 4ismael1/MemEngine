@@ -1,4 +1,5 @@
 mod commands;
+mod ct_table;
 mod engine;
 mod models;
 
@@ -29,6 +30,7 @@ pub fn run() {
             commands::cancel_scan,
             commands::get_scan_results,
             commands::write_memory,
+            commands::write_watch_value,
             commands::add_watch,
             commands::remove_watch,
             commands::set_watch_frozen,
@@ -37,8 +39,11 @@ pub fn run() {
             commands::tick_process,
             commands::pick_save_watch_table_path,
             commands::pick_load_watch_table_path,
+            commands::pick_save_cheat_engine_table_path,
             commands::save_watch_table,
-            commands::load_watch_table
+            commands::save_cheat_engine_table,
+            commands::load_watch_table,
+            commands::load_cheat_engine_table
         ])
         .run(tauri::generate_context!())
         .expect("error while running MemEngine");

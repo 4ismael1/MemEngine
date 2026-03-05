@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import type { ScanRequest } from "../types";
 import { mockBackend } from "./mockBackend";
 
@@ -11,6 +11,10 @@ const defaultRequest: ScanRequest = {
 };
 
 describe("mock backend", () => {
+  beforeEach(() => {
+    mockBackend.__resetForTests();
+  });
+
   it("attaches process and performs first scan", async () => {
     const processes = await mockBackend.listProcesses();
     expect(processes.length).toBeGreaterThan(0);
@@ -156,5 +160,54 @@ describe("mock backend", () => {
     const live = await mockBackend.listWatch();
     expect(live.length).toBe(1);
     expect(live[0].address).toBe(target.address);
+  });
+
+  it("normalizes CT save paths and enforces .ct extension on CE imports", async () => {
+    const processes = await mockBackend.listProcesses();
+    await mockBackend.attachProcess(processes[0].pid);
+    const first = await mockBackend.firstScan(defaultRequest);
+    const target = first.rows[0];
+
+    await mockBackend.addWatch({
+      address: target.address,
+      value_type: "i32",
+      value: target.value,
+      alias: "coins",
+      frozen: false
+    });
+
+    const savedPath = await mockBackend.saveCheatEngineTable("tables/session-legacy");
+    expect(savedPath).toBe("tables/session-legacy.ct");
+
+    await expect(mockBackend.loadCheatEngineTable("tables/session-legacy")).rejects.toThrow(
+      /requires a \.ct file/i
+    );
+
+    const imported = await mockBackend.loadCheatEngineTable("tables/session-legacy.ct");
+    expect(imported.imported).toBe(1);
+    expect(imported.skipped).toBe(0);
+  });
+
+  it("injects next CT import warnings once for UI warning flow tests", async () => {
+    const processes = await mockBackend.listProcesses();
+    await mockBackend.attachProcess(processes[0].pid);
+    const first = await mockBackend.firstScan(defaultRequest);
+    const target = first.rows[0];
+
+    await mockBackend.addWatch({
+      address: target.address,
+      value_type: "i32",
+      value: target.value,
+      alias: "coins",
+      frozen: false
+    });
+    await mockBackend.saveCheatEngineTable("tables/session-a.ct");
+
+    mockBackend.__setNextCtImportWarningsForTests(["warning-a"]);
+    const firstImport = await mockBackend.loadCheatEngineTable("tables/session-a.ct");
+    expect(firstImport.warnings).toEqual(["warning-a"]);
+
+    const secondImport = await mockBackend.loadCheatEngineTable("tables/session-a.ct");
+    expect(secondImport.warnings).toEqual([]);
   });
 });

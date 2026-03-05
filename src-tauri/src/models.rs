@@ -108,9 +108,12 @@ pub struct PagedScanResults {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WatchEntry {
     pub address: u64,
+    pub address_expression: Option<String>,
+    pub pointer_offsets: Option<Vec<i64>>,
     pub value_type: ValueType,
     pub value: String,
     pub alias: Option<String>,
+    pub group_path: Option<Vec<String>>,
     pub frozen: bool,
 }
 
@@ -120,6 +123,13 @@ pub struct UpdateWatchRequest {
     pub value_type: ValueType,
     pub value: String,
     pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WriteWatchRequest {
+    pub address: u64,
+    pub value_type: ValueType,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,4 +155,12 @@ pub struct PointerCandidate {
 pub struct PointerScanResults {
     pub total: usize,
     pub rows: Vec<PointerCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CtImportSummary {
+    pub imported: usize,
+    pub skipped: usize,
+    pub warnings: Vec<String>,
+    pub entries: Vec<WatchEntry>,
 }

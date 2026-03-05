@@ -1,4 +1,5 @@
 import type {
+  CtImportSummary,
   PagedScanResults,
   PointerScanRequest,
   PointerScanResults,
@@ -8,7 +9,8 @@ import type {
   UpdateWatchRequest,
   WatchEntry,
   WriteMemoryRequest,
-  WriteMemoryResult
+  WriteMemoryResult,
+  WriteWatchRequest
 } from "../types";
 import { mockBackend } from "./mockBackend";
 
@@ -130,6 +132,14 @@ export const api = {
     return invokeOrMock("write_memory", { request }, () => mockBackend.writeMemory(request));
   },
 
+  writeWatchValue(request: WriteWatchRequest): Promise<WriteMemoryResult> {
+    return invokeOrMock(
+      "write_watch_value",
+      { request },
+      () => mockBackend.writeWatchValue(request)
+    );
+  },
+
   addWatch(entry: WatchEntry): Promise<WatchEntry> {
     return invokeOrMock("add_watch", { entry }, () => mockBackend.addWatch(entry));
   },
@@ -174,6 +184,14 @@ export const api = {
     );
   },
 
+  pickSaveCheatEngineTablePath(): Promise<string | null> {
+    return invokeOrMock(
+      "pick_save_cheat_engine_table_path",
+      undefined,
+      () => mockBackend.pickSaveCheatEngineTablePath()
+    );
+  },
+
   saveWatchTable(path?: string): Promise<string> {
     const args = path === undefined ? undefined : { path };
     return invokeOrMock("save_watch_table", args, () => mockBackend.saveWatchTable(path));
@@ -182,5 +200,22 @@ export const api = {
   loadWatchTable(path?: string): Promise<WatchEntry[]> {
     const args = path === undefined ? undefined : { path };
     return invokeOrMock("load_watch_table", args, () => mockBackend.loadWatchTable(path));
+  },
+
+  saveCheatEngineTable(path?: string): Promise<string> {
+    const args = path === undefined ? undefined : { path };
+    return invokeOrMock(
+      "save_cheat_engine_table",
+      args,
+      () => mockBackend.saveCheatEngineTable(path)
+    );
+  },
+
+  loadCheatEngineTable(path: string): Promise<CtImportSummary> {
+    return invokeOrMock(
+      "load_cheat_engine_table",
+      { path },
+      () => mockBackend.loadCheatEngineTable(path)
+    );
   }
 };

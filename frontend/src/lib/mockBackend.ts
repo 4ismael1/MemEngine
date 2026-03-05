@@ -1,4 +1,5 @@
 import type {
+  CtImportSummary,
   PagedScanResults,
   PointerCandidate,
   PointerScanRequest,
@@ -11,14 +12,17 @@ import type {
   ValueType,
   WatchEntry,
   WriteMemoryRequest,
-  WriteMemoryResult
+  WriteMemoryResult,
+  WriteWatchRequest
 } from "../types";
 
 const BASE_ADDRESS = 0x10000000;
 const STRIDE = 8;
 const DEFAULT_TABLE_PATH = "mock://watch-table/default.memtable.json";
+const DEFAULT_CT_PATH = "mock://watch-table/watch-table.ct";
 const savedWatchTables = new Map<string, WatchEntry[]>();
-let lastDialogPath = DEFAULT_TABLE_PATH;
+let lastDialogPath = DEFAULT_CT_PATH;
+let nextCtImportWarnings: string[] | null = null;
 
 type Session = {
   info: SessionInfo;
@@ -174,6 +178,14 @@ function normalizeTablePath(path?: string): string {
   return trimmed;
 }
 
+function normalizeCheatTablePath(path?: string): string {
+  const trimmed = path?.trim();
+  if (!trimmed) {
+    return DEFAULT_CT_PATH;
+  }
+  return trimmed.toLowerCase().endsWith(".ct") ? trimmed : `${trimmed}.ct`;
+}
+
 function resolveScanBounds(request: ScanRequest, memoryLength: number): [number, number] {
   if (request.start_address == null && request.end_address == null) {
     return [0, memoryLength];
@@ -301,6 +313,17 @@ function applyScanFilter(
 }
 
 export const mockBackend = {
+  __resetForTests(): void {
+    state.session = null;
+    savedWatchTables.clear();
+    lastDialogPath = DEFAULT_CT_PATH;
+    nextCtImportWarnings = null;
+  },
+
+  __setNextCtImportWarningsForTests(warnings: string[]): void {
+    nextCtImportWarnings = [...warnings];
+  },
+
   async listProcesses(): Promise<ProcessSummary[]> {
     return processPool;
   },
@@ -591,6 +614,34 @@ export const mockBackend = {
     }
   },
 
+  async writeWatchValue(request: WriteWatchRequest): Promise<WriteMemoryResult> {
+    const session = ensureSession();
+    const watch = session.watchMap.get(request.address);
+    if (!watch) {
+      return {
+        address: request.address,
+        status: "error",
+        message: "Watch address not found",
+        error_kind: "INVALID_ADDRESS",
+        error_code: null
+      };
+    }
+
+    const result = await this.writeMemory({
+      address: watch.address,
+      value_type: request.value_type,
+      value: request.value
+    });
+    if (result.status === "ok") {
+      session.watchMap.set(request.address, {
+        ...watch,
+        value_type: request.value_type,
+        value: request.value
+      });
+    }
+    return result;
+  },
+
   async addWatch(entry: WatchEntry): Promise<WatchEntry> {
     const session = ensureSession();
     session.watchMap.set(entry.address, entry);
@@ -624,9 +675,12 @@ export const mockBackend = {
     const _ = fromNumeric(value, request.value_type);
     const updated: WatchEntry = {
       address: request.address,
+      address_expression: current.address_expression ?? null,
+      pointer_offsets: current.pointer_offsets ?? null,
       value_type: request.value_type,
       value,
       alias,
+      group_path: current.group_path ?? null,
       frozen: current.frozen
     };
     session.watchMap.set(request.address, updated);
@@ -672,9 +726,25 @@ export const mockBackend = {
     return lastDialogPath;
   },
 
+  async pickSaveCheatEngineTablePath(): Promise<string | null> {
+    if (!lastDialogPath.toLowerCase().endsWith(".ct")) {
+      lastDialogPath = DEFAULT_CT_PATH;
+    }
+    return lastDialogPath;
+  },
+
   async saveWatchTable(path?: string): Promise<string> {
     const session = ensureSession();
     const resolvedPath = normalizeTablePath(path);
+    const snapshot = [...session.watchMap.values()].map((entry) => ({ ...entry }));
+    savedWatchTables.set(resolvedPath, snapshot);
+    lastDialogPath = resolvedPath;
+    return resolvedPath;
+  },
+
+  async saveCheatEngineTable(path?: string): Promise<string> {
+    const session = ensureSession();
+    const resolvedPath = normalizeCheatTablePath(path);
     const snapshot = [...session.watchMap.values()].map((entry) => ({ ...entry }));
     savedWatchTables.set(resolvedPath, snapshot);
     lastDialogPath = resolvedPath;
@@ -687,5 +757,25 @@ export const mockBackend = {
     const restored = (savedWatchTables.get(resolvedPath) ?? []).map((entry) => ({ ...entry }));
     session.watchMap = new Map(restored.map((entry) => [entry.address, entry]));
     return restored;
+  },
+
+  async loadCheatEngineTable(path: string): Promise<CtImportSummary> {
+    if (!path.toLowerCase().endsWith(".ct")) {
+      throw new Error("Cheat Engine import requires a .ct file");
+    }
+
+    const session = ensureSession();
+    const resolvedPath = normalizeCheatTablePath(path);
+    const restored = (savedWatchTables.get(resolvedPath) ?? []).map((entry) => ({ ...entry }));
+    session.watchMap = new Map(restored.map((entry) => [entry.address, entry]));
+    lastDialogPath = resolvedPath;
+    const warnings = nextCtImportWarnings ?? [];
+    nextCtImportWarnings = null;
+    return {
+      imported: restored.length,
+      skipped: 0,
+      warnings,
+      entries: restored
+    };
   }
 };
