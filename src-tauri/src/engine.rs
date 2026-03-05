@@ -44,6 +44,13 @@ pub struct ProtectionIssue {
 
 impl std::fmt::Display for ProtectionIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.operation == "open_process" && self.code == 5 {
+            return write!(
+                f,
+                "[{}] access denied while attaching process (code={}). Try running MemEngine as Administrator. Protected or anti-cheat processes may still refuse access.",
+                self.kind, self.code
+            );
+        }
         match (self.address, self.size) {
             (Some(address), Some(size)) => write!(
                 f,
@@ -1082,33 +1089,53 @@ impl Drop for ProcessHandle {
 impl ProcessHandle {
     fn open(pid: u32) -> Result<Self, EngineError> {
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-            PROCESS_VM_WRITE,
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
         };
 
-        let desired =
-            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION;
-        // SAFETY: OpenProcess is called with PID provided by caller and fixed flags.
-        let full_access = unsafe { OpenProcess(desired, 0, pid) };
-        if !full_access.is_null() {
-            return Ok(Self {
-                handle: full_access,
-                pid,
-                writable: true,
-            });
+        try_enable_debug_privilege();
+
+        let writable_attempts = [
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION,
+            PROCESS_QUERY_LIMITED_INFORMATION
+                | PROCESS_VM_READ
+                | PROCESS_VM_WRITE
+                | PROCESS_VM_OPERATION,
+        ];
+
+        let mut code = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        for desired in writable_attempts {
+            // SAFETY: OpenProcess is called with PID provided by caller and fixed flags.
+            let full_access = unsafe { OpenProcess(desired, 0, pid) };
+            if !full_access.is_null() {
+                return Ok(Self {
+                    handle: full_access,
+                    pid,
+                    writable: true,
+                });
+            }
+            code = last_os_error_code();
+            if code != windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED {
+                break;
+            }
         }
 
-        let code = last_os_error_code();
         if code == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED {
-            let read_only_flags = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
-            // SAFETY: OpenProcess is called with PID provided by caller and fixed flags.
-            let read_only = unsafe { OpenProcess(read_only_flags, 0, pid) };
-            if !read_only.is_null() {
-                return Ok(Self {
-                    handle: read_only,
-                    pid,
-                    writable: false,
-                });
+            let read_only_attempts = [
+                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            ];
+            for flags in read_only_attempts {
+                // SAFETY: OpenProcess is called with PID provided by caller and fixed flags.
+                let read_only = unsafe { OpenProcess(flags, 0, pid) };
+                if !read_only.is_null() {
+                    return Ok(Self {
+                        handle: read_only,
+                        pid,
+                        writable: false,
+                    });
+                }
+                code = last_os_error_code();
             }
         }
 
@@ -1355,6 +1382,64 @@ impl ProcessHandle {
 
     fn module_base_address(&self, _module_name: &str) -> Result<u64, EngineError> {
         Err(EngineError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(windows)]
+fn try_enable_debug_privilege() {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+            TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    let mut token = std::ptr::null_mut();
+    // SAFETY: OpenProcessToken is called for current process with a valid out pointer.
+    let opened = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    };
+    if opened == 0 || token.is_null() {
+        return;
+    }
+
+    let mut luid = unsafe { std::mem::zeroed() };
+    let name: Vec<u16> = "SeDebugPrivilege"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: LookupPrivilegeValueW reads a null-terminated string and writes to a valid LUID pointer.
+    let looked_up = unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) };
+    if looked_up != 0 {
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: Token handle is valid and privileges points to initialized TOKEN_PRIVILEGES.
+        unsafe {
+            AdjustTokenPrivileges(
+                token,
+                0,
+                &privileges,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    // SAFETY: Token handle was returned by OpenProcessToken and is owned locally.
+    unsafe {
+        CloseHandle(token);
     }
 }
 

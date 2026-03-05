@@ -7,12 +7,12 @@
 [![React](https://img.shields.io/badge/react-18-61DAFB?logo=react&logoColor=000)](frontend/package.json)
 [![TypeScript](https://img.shields.io/badge/typescript-5-3178C6?logo=typescript&logoColor=fff)](frontend/package.json)
 [![Tests](https://img.shields.io/badge/tests-vitest%20%2B%20cargo-2ea043)](#quality-gates)
-[![Release](https://img.shields.io/badge/release-v1.1.0-2563eb)](#)
+[![Release](https://img.shields.io/badge/release-v1.1.1-2563eb)](#)
 [![License](https://img.shields.io/badge/license-Apache--2.0-0b5fff)](LICENSE)
 
 MemEngine es una aplicacion de escritorio para escaneo y edicion de memoria en Windows, construida con Rust + Tauri y una UI compacta en React.
 
-Version actual de publicacion: `v1.1.0`.
+Version actual de publicacion: `v1.1.1`.
 
 Su objetivo es ofrecer un flujo rapido y estable para pruebas locales/offline: adjuntar proceso, escanear valores, refinar resultados, editar memoria y mantener tablas de trabajo reutilizables.
 
@@ -99,6 +99,7 @@ graph LR
 ## Requisitos
 
 - Windows 10/11
+- Privilegios de administrador (UAC) para adjuntar procesos reales
 - Rust stable toolchain
 - Node.js 20+
 - npm 10+
